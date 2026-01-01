@@ -1,0 +1,396 @@
+"""Tests for database-backed config loading and saving."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from gimmes.config import (
+    DEFAULT_SERIES,
+    SERIES_CATEGORIES,
+    GimmesConfig,
+    Mode,
+    RiskConfig,
+    _load_config_from_db,
+    config_keys_in_db,
+    load_config,
+    save_config_value,
+    save_config_values,
+)
+
+
+def _create_config_db(path):
+    """Create a minimal DB with the config table for testing."""
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    conn.commit()
+    conn.close()
+
+
+class TestLoadConfigFromDb:
+    def test_returns_empty_when_db_missing(self, tmp_path):
+        result = _load_config_from_db(tmp_path / "nonexistent.db")
+        assert result == {}
+
+    def test_returns_empty_when_table_missing(self, tmp_path):
+        db = tmp_path / "test.db"
+        conn = sqlite3.connect(str(db))
+        conn.close()
+        result = _load_config_from_db(db)
+        assert result == {}
+
+    def test_loads_simple_values(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        conn = sqlite3.connect(str(db))
+        conn.execute("INSERT INTO config (key, value) VALUES (?, ?)",
+                     ("strategy.gimme_threshold", json.dumps(80)))
+        conn.commit()
+        conn.close()
+
+        result = _load_config_from_db(db)
+        assert result == {"strategy": {"gimme_threshold": 80}}
+
+    def test_loads_nested_values(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        conn = sqlite3.connect(str(db))
+        conn.execute("INSERT INTO config (key, value) VALUES (?, ?)",
+                     ("scoring.weights.edge_size", json.dumps(0.40)))
+        conn.commit()
+        conn.close()
+
+        result = _load_config_from_db(db)
+        assert result == {"scoring": {"weights": {"edge_size": 0.40}}}
+
+    def test_loads_list_values(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        conn = sqlite3.connect(str(db))
+        conn.execute("INSERT INTO config (key, value) VALUES (?, ?)",
+                     ("scanner.series", json.dumps(["KXCPI", "KXGDP"])))
+        conn.commit()
+        conn.close()
+
+        result = _load_config_from_db(db)
+        assert result["scanner"]["series"] == ["KXCPI", "KXGDP"]
+
+
+class TestConfigKeysInDb:
+    def test_returns_empty_when_db_missing(self, tmp_path):
+        result = config_keys_in_db(tmp_path / "nonexistent.db")
+        assert result == set()
+
+    def test_returns_keys(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("strategy.gimme_threshold", 80, db_path=db)
+        save_config_value("risk.bankroll_paper", 1000.0, db_path=db)
+
+        result = config_keys_in_db(db)
+        assert result == {"strategy.gimme_threshold", "risk.bankroll_paper"}
+
+
+class TestSaveConfigValue:
+    def test_inserts_new_value(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+
+        save_config_value("strategy.gimme_threshold", 80, db_path=db)
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute("SELECT value FROM config WHERE key = ?",
+                           ("strategy.gimme_threshold",)).fetchone()
+        conn.close()
+        assert json.loads(row[0]) == 80
+
+    def test_replaces_existing_value(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+
+        save_config_value("strategy.gimme_threshold", 80, db_path=db)
+        save_config_value("strategy.gimme_threshold", 90, db_path=db)
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute("SELECT value FROM config WHERE key = ?",
+                           ("strategy.gimme_threshold",)).fetchone()
+        conn.close()
+        assert json.loads(row[0]) == 90
+
+
+class TestSaveConfigValues:
+    def test_saves_multiple_values(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+
+        save_config_values({
+            "strategy.gimme_threshold": 80,
+            "risk.bankroll_paper": 1000.0,
+        }, db_path=db)
+
+        conn = sqlite3.connect(str(db))
+        rows = conn.execute("SELECT key, value FROM config ORDER BY key").fetchall()
+        conn.close()
+        assert len(rows) == 2
+        assert json.loads(rows[0][1]) == 1000.0  # risk.bankroll_paper
+        assert json.loads(rows[1][1]) == 80  # strategy.gimme_threshold
+
+
+class TestSaveAutoCreatesTable:
+    def test_creates_table_when_missing(self, tmp_path):
+        """save_config_values auto-creates the config table in a pre-migration DB."""
+        db = tmp_path / "test.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE other (id INTEGER)")
+        conn.commit()
+        conn.close()
+
+        save_config_values({"strategy.gimme_threshold": 80}, db_path=db)
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute(
+            "SELECT value FROM config WHERE key = ?",
+            ("strategy.gimme_threshold",),
+        ).fetchone()
+        conn.close()
+        assert json.loads(row[0]) == 80
+
+    def test_creates_db_and_table_from_scratch(self, tmp_path):
+        """save_config_values works when the DB file does not exist."""
+        db = tmp_path / "subdir" / "new.db"
+
+        save_config_values({"risk.bankroll_paper": 500.0}, db_path=db)
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute(
+            "SELECT value FROM config WHERE key = ?",
+            ("risk.bankroll_paper",),
+        ).fetchone()
+        conn.close()
+        assert json.loads(row[0]) == 500.0
+
+
+class TestLoadConfig:
+    def test_loads_defaults_when_no_db(self, tmp_path):
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.strategy.gimme_threshold == 75
+        assert config.risk.bankroll_paper == 5_000.0
+
+    def test_loads_overrides_from_db(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("strategy.min_edge_after_fees", 0.08, db_path=db)
+
+        config = load_config(db_path=db)
+        assert config.strategy.min_edge_after_fees == 0.08
+
+    def test_non_overridden_fields_use_defaults(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("strategy.gimme_threshold", 80, db_path=db)
+
+        config = load_config(db_path=db)
+        assert config.strategy.gimme_threshold == 80
+        assert config.strategy.min_market_price == 0.55  # default
+
+
+class TestDefaultSeries:
+    def test_series_defaults_to_curated_list_when_no_db(self, tmp_path):
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.scanner.series == DEFAULT_SERIES
+
+    def test_series_defaults_to_curated_list_with_empty_db(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        config = load_config(db_path=db)
+        assert config.scanner.series == DEFAULT_SERIES
+
+    def test_explicit_series_overrides_default(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("scanner.series", ["KXGDP"], db_path=db)
+        config = load_config(db_path=db)
+        assert config.scanner.series == ["KXGDP"]
+
+    def test_explicit_empty_series_overrides_default(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("scanner.series", [], db_path=db)
+        config = load_config(db_path=db)
+        assert config.scanner.series == []
+
+    def test_default_series_matches_categories(self):
+        flat = [t for tickers in SERIES_CATEGORIES.values() for t in tickers]
+        assert flat == DEFAULT_SERIES
+
+    def test_series_categories_no_duplicates(self):
+        all_tickers = [t for tickers in SERIES_CATEGORIES.values() for t in tickers]
+        assert len(all_tickers) == len(set(all_tickers)), "Duplicate ticker in SERIES_CATEGORIES"
+
+
+class TestMonitorPriceTrigger:
+    def test_default_is_10(self, tmp_path):
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.risk.monitor_price_trigger_pp == 10
+
+    def test_loads_from_db(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("risk.monitor_price_trigger_pp", 15, db_path=db)
+
+        config = load_config(db_path=db)
+        assert config.risk.monitor_price_trigger_pp == 15
+
+
+class TestPositionStopLoss:
+    def test_default_is_015(self, tmp_path):
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.risk.position_stop_loss_pct == 0.15
+
+    def test_loads_from_db(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("risk.position_stop_loss_pct", 0.25, db_path=db)
+
+        config = load_config(db_path=db)
+        assert config.risk.position_stop_loss_pct == 0.25
+
+
+class TestPositionTakeProfit:
+    def test_default_is_080(self, tmp_path):
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.risk.position_take_profit_pct == 0.80
+
+    def test_loads_from_db(self, tmp_path):
+        db = tmp_path / "test.db"
+        _create_config_db(db)
+        save_config_value("risk.position_take_profit_pct", 0.70, db_path=db)
+
+        config = load_config(db_path=db)
+        assert config.risk.position_take_profit_pct == 0.70
+
+
+class TestPrivateKeyPasswordConfig:
+    def test_reads_password_from_env(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("KALSHI_PRIVATE_KEY_PASSWORD", "my-secret")
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.private_key_password == "my-secret"
+
+    def test_password_none_when_unset(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("KALSHI_PRIVATE_KEY_PASSWORD", raising=False)
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.private_key_password is None
+
+    def test_empty_password_treated_as_none(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("KALSHI_PRIVATE_KEY_PASSWORD", "")
+        config = load_config(db_path=tmp_path / "nonexistent.db")
+        assert config.private_key_password is None
+
+
+class TestBankrollProperty:
+    def test_driving_range_returns_paper(self):
+        config = GimmesConfig(
+            mode=Mode.DRIVING_RANGE,
+            risk=RiskConfig(bankroll_paper=3000.0, bankroll_real=800.0),
+        )
+        assert config.bankroll == 3000.0
+
+    def test_championship_returns_real(self):
+        config = GimmesConfig(
+            mode=Mode.CHAMPIONSHIP,
+            risk=RiskConfig(bankroll_paper=3000.0, bankroll_real=800.0),
+        )
+        assert config.bankroll == 800.0
+
+    def test_championship_default_is_zero(self):
+        config = GimmesConfig(mode=Mode.CHAMPIONSHIP)
+        assert config.bankroll == 0.0
+
+
+class TestMigrationV14:
+    """Migration v14: split risk.bankroll → bankroll_paper (bankroll_real stays 0)."""
+
+    def _seed_v13_db(self, path, bankroll_value=None):
+        """Create a DB at version 13 with optional risk.bankroll row."""
+        import json
+        conn = sqlite3.connect(str(path))
+        conn.execute(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL, "
+            "applied_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        )
+        conn.execute("INSERT INTO schema_version (version) VALUES (13)")
+        conn.execute(
+            "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+        )
+        if bankroll_value is not None:
+            conn.execute(
+                "INSERT INTO config (key, value) VALUES (?, ?)",
+                ("risk.bankroll", json.dumps(bankroll_value)),
+            )
+        conn.commit()
+        conn.close()
+
+    @pytest.mark.asyncio
+    async def test_migrates_old_bankroll_to_paper_only(self, tmp_path):
+        from gimmes.store.database import Database
+        from gimmes.store.migrations import run_migrations
+
+        db_path = tmp_path / "v14.db"
+        self._seed_v13_db(db_path, bankroll_value=750.0)
+
+        async with Database(db_path) as db:
+            version = await run_migrations(db)
+
+        assert version >= 14
+        conn = sqlite3.connect(str(db_path))
+        # bankroll_paper should have the old value
+        row = conn.execute(
+            "SELECT value FROM config WHERE key = 'risk.bankroll_paper'"
+        ).fetchone()
+        assert row is not None
+        assert json.loads(row[0]) == 750.0
+        # bankroll_real should NOT exist (stays at default 0)
+        row = conn.execute(
+            "SELECT value FROM config WHERE key = 'risk.bankroll_real'"
+        ).fetchone()
+        assert row is None
+        # old key should be deleted
+        row = conn.execute(
+            "SELECT value FROM config WHERE key = 'risk.bankroll'"
+        ).fetchone()
+        assert row is None
+        conn.close()
+
+    @pytest.mark.asyncio
+    async def test_no_old_key_still_bumps_version(self, tmp_path):
+        from gimmes.store.database import Database
+        from gimmes.store.migrations import run_migrations
+
+        db_path = tmp_path / "v14_fresh.db"
+        self._seed_v13_db(db_path)  # no bankroll row
+
+        async with Database(db_path) as db:
+            version = await run_migrations(db)
+
+        assert version >= 14
+
+    @pytest.mark.asyncio
+    async def test_idempotent(self, tmp_path):
+        from gimmes.store.database import Database
+        from gimmes.store.migrations import run_migrations
+
+        db_path = tmp_path / "v14_idem.db"
+        self._seed_v13_db(db_path, bankroll_value=750.0)
+
+        async with Database(db_path) as db:
+            await run_migrations(db)
+        async with Database(db_path) as db:
+            version = await run_migrations(db)
+
+        assert version >= 14

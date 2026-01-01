@@ -1,0 +1,94 @@
+"""Market scanner — filters markets for gimme candidates."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from gimmes.config import GimmesConfig
+from gimmes.models.market import Market, MarketStatus
+
+
+def effective_price(yes_price: float, side: str) -> float:
+    """Return the buy price for the given side.
+
+    YES side: returns the YES price as-is.
+    NO side: returns 1 - YES price (the NO price).
+    """
+    if side == "no":
+        return round(1.0 - yes_price, 4)
+    return yes_price
+
+
+def days_until(dt: datetime | None) -> float | None:
+    """Calculate days from now until a datetime."""
+    if dt is None:
+        return None
+    now = datetime.now(UTC)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    delta = dt - now
+    return delta.total_seconds() / 86400
+
+
+def filter_markets(
+    markets: list[Market],
+    config: GimmesConfig,
+    *,
+    exclude_tickers: set[str] | None = None,
+) -> list[Market]:
+    """Filter markets by gimme scanning criteria.
+
+    Filters by:
+    - Excluded tickers (e.g. open positions)
+    - Price range (min_market_price to max_market_price)
+    - Minimum volume / open interest
+    - Market status (active only)
+    - Time to resolution
+
+    Category filtering is handled upstream by fetching markets per series.
+    Returns filtered markets sorted by volume (descending).
+    """
+    sc = config.scanner
+    st = config.strategy
+    candidates: list[Market] = []
+
+    for m in markets:
+        # Skip tickers with open positions
+        if exclude_tickers and m.ticker in exclude_tickers:
+            continue
+
+        # Must be active
+        if m.status != MarketStatus.ACTIVE:
+            continue
+
+        # Price range check (from the configured side's perspective)
+        raw_price = m.midpoint if m.midpoint > 0 else m.last_price
+        price = effective_price(raw_price, st.side)
+        if price < st.min_market_price or price > st.max_market_price:
+            continue
+
+        # Volume filter
+        vol = m.volume_24h if m.volume_24h > 0 else m.volume
+        if vol < sc.min_volume:
+            continue
+
+        # Open interest filter
+        if m.open_interest < sc.min_open_interest:
+            continue
+
+        # Time to resolution — reject markets with no time info
+        days = days_until(m.close_time)
+        if days is None:
+            days = days_until(m.expiration_time)
+        if days is None:
+            continue  # Perpetual or unknown — skip
+        if days < sc.min_days_to_resolution:
+            continue
+        if days > sc.max_days_to_resolution:
+            continue
+
+        candidates.append(m)
+
+    # Sort by volume descending
+    candidates.sort(key=lambda m: m.volume_24h or m.volume, reverse=True)
+    return candidates
